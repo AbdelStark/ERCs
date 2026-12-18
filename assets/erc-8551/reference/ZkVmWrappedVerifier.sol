@@ -2,13 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {IERC165, AssuranceClass, IInferenceVerifier, InferenceClaim, InferenceClaims} from "../VerifiableInference.sol";
-
-/// @title IZkVmVerifierGateway
-/// @notice Minimal external zkVM Groth16 or Plonk gateway interface (reverts on invalid proof).
-interface IZkVmVerifierGateway {
-    /// @notice Verifies a zkVM proof for `programVKey` and `publicValues`, reverting if invalid.
-    function verifyProof(bytes32 programVKey, bytes calldata publicValues, bytes calldata proofBytes) external view;
-}
+import {IProofBackend, callProofBackend, readProofGasLimit} from "./IProofBackend.sol";
 
 /// @title ZkVmWrappedVerifier
 /// @notice Adapter wrapping a succinct zkVM proof of an offchain inference verifier execution, for claims bound to one
@@ -20,25 +14,25 @@ interface IZkVmVerifierGateway {
 ///      context from another chain, or any context not built by `actionContext` therefore never verifies, and a proof
 ///      for one action, consumer or chain cannot verify another. The fields in `evidence` only add checks: each must
 ///      agree with the caller's `claimDigest`, which the proof fixes. For content-addressed claims (`context == 0`),
-///      use `NativeValuesZkVmVerifier`.
+///      use a verifier whose guest commits the claim fields themselves rather than a digest. The proof goes to a
+///      pinned `IProofBackend`, so the contract holds no proving-system logic. It forwards at most `proofGasLimit`
+///      gas (declared by the backend and read once at deployment), so a malformed proof costs the caller a bounded
+///      amount, and reverts with `InsufficientProofGas` when a failed call may have been starved of gas.
 contract ZkVmWrappedVerifier is IInferenceVerifier {
-    /// @notice Underlying zkVM verification gateway contract.
-    IZkVmVerifierGateway public immutable gateway;
-    /// @notice Pinned verification key for the guest verifier program.
-    bytes32 public immutable guestProgramVKey;
-    /// @notice Pinned 4-byte verifier selector that must prefix every proof. It is never zero, so neither the prover
-    ///         nor the owner of a routing gateway (such as SP1's or RISC Zero's) can pick another verifier version.
-    bytes4 public immutable proofSelector;
+    /// @notice Pinned proof backend (one adapter for one vendor verifier version).
+    IProofBackend public immutable backend;
+    /// @notice Pinned identifier of the guest program that commits `abi.encode(claimDigest)`.
+    bytes32 public immutable programId;
+    /// @notice Gas forwarded to the backend, as `backend.maxVerifyGas()` declared at deployment.
+    uint256 public immutable proofGasLimit;
 
     error ZeroAddress();
-    error ZeroProofSelector();
 
-    constructor(IZkVmVerifierGateway gateway_, bytes32 guestProgramVKey_, bytes4 proofSelector_) {
-        if (address(gateway_) == address(0)) revert ZeroAddress();
-        if (proofSelector_ == bytes4(0)) revert ZeroProofSelector();
-        gateway = gateway_;
-        guestProgramVKey = guestProgramVKey_;
-        proofSelector = proofSelector_;
+    constructor(IProofBackend backend_, bytes32 programId_) {
+        if (address(backend_) == address(0)) revert ZeroAddress();
+        backend = backend_;
+        programId = programId_;
+        proofGasLimit = readProofGasLimit(backend_);
     }
 
     /// @inheritdoc IERC165
@@ -80,13 +74,9 @@ contract ZkVmWrappedVerifier is IInferenceVerifier {
             })
         );
         if (rebuilt != claimDigest) return (false, AssuranceClass.Unverified);
-        if (proofBytes.length < 4 || bytes4(proofBytes) != proofSelector) {
-            return (false, AssuranceClass.Unverified);
-        }
-        try gateway.verifyProof(guestProgramVKey, abi.encode(claimDigest), proofBytes) {
-            return (true, AssuranceClass.WrappedValidityProof);
-        } catch {
-            return (false, AssuranceClass.Unverified);
-        }
+        bytes memory data = abi.encodeCall(IProofBackend.verify, (programId, abi.encode(claimDigest), proofBytes));
+        return callProofBackend(backend, proofGasLimit, data)
+            ? (true, AssuranceClass.WrappedValidityProof)
+            : (false, AssuranceClass.Unverified);
     }
 }
